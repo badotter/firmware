@@ -6,13 +6,16 @@
 #include "./otterNetPins.h"
 #include "./picoLogger.h"
 #include "./OTAUpdateManager.h"
+#include "./otterNetVersion.h"
+#include "PowerStatus.h"
+#include "power.h"
 
 #include "nimble/NimbleBluetooth.h"
 NimbleBluetooth *nimbleBluetooth = nullptr;
 
 
 static const char* heltec_commands[] = {
-    "reboot", "ota", "status", "ping", "rebootPico"
+    "reboot", "ota", "status", "ping", "rebootPico", "battdiag"
 };
 
 //NEW: in order to avoid updating the Heltec firmware every time we add a new command, just forward all non-Heltec commands to the Pico.
@@ -147,14 +150,76 @@ LocalCommandResult HeltecCommandProcessor::handleStatus(uint32_t from_node) {
 
     uint32_t heap_free = ESP.getFreeHeap();
 
-    uint32_t battery_mv = analogReadMilliVolts(BATTERY_PIN) * 2;
-    
+    // Battery from Meshtastic's own power code, which switches the V3's divider on
+    // (ADC_CTRL) and applies the right multiplier. Reading BATTERY_PIN directly does neither.
+    char batt[48];
+    if (powerStatus && powerStatus->getHasBattery()) {
+        snprintf(batt, sizeof(batt), "%.2fV (%u%%)%s", powerStatus->getBatteryVoltageMv() / 1000.0f,
+                 powerStatus->getBatteryChargePercent(), powerStatus->getIsCharging() ? " charging" : "");
+    } else if (powerStatus) {
+        // Meshtastic reports "no battery" when its reading is under ~2.6 V; /battdiag shows the raw numbers.
+        snprintf(batt, sizeof(batt), "none detected (read under 2.6V, try /battdiag)");
+    } else {
+        snprintf(batt, sizeof(batt), "unknown");
+    }
+
     char line4[80];
     snprintf(line4, sizeof(line4), "Bluetooth: %s", nimbleBluetooth && nimbleBluetooth->isActive() ? "active" : "inactive");
-   
-    snprintf(result.response, sizeof(result.response), 
-             "Uptime: %s, Free heap: %lu bytes, Battery: %lu mV, %s", line, heap_free, battery_mv, line4);
+
+    snprintf(result.response, sizeof(result.response),
+             "otterNet server v%s, %s, Free heap: %lu bytes, Battery: %s, %s",
+             OTTERNET_SERVER_VERSION, line, heap_free, batt, line4);
     
+    return result;
+}
+
+#if defined(BATTERY_PIN) && defined(ARCH_ESP32) && defined(ADC_CTRL)
+// Meshtastic's ADC calibration for the battery channel (set up in Power.cpp analogInit()).
+extern esp_adc_cal_characteristics_t *adc_characs;
+#endif
+
+// Battery diagnostic: reads the battery pin the same way Meshtastic does (legacy adc1 driver,
+// same channel, same calibration) with ADC_CTRL driven LOW and then HIGH. One of the two should
+// switch the divider on and give pin mV * multiplier = battery voltage. Uses adc1_get_raw rather
+// than analogRead, because analogRead would reset the channel's attenuation and break Meshtastic's reading.
+LocalCommandResult HeltecCommandProcessor::handleBattDiag(uint32_t from_node) {
+    LocalCommandResult result;
+    result.handled = true;
+    result.success = true;
+    result.should_forward_to_pico = false;
+
+#if defined(BATTERY_PIN) && defined(ARCH_ESP32) && defined(ADC_CTRL)
+    float mult = config.power.adc_multiplier_override > 0 ? config.power.adc_multiplier_override : (float)(ADC_MULTIPLIER);
+
+    // What Meshtastic's V3 code sees when it reads ADC_CTRL to decide which level means "on".
+    pinMode(ADC_CTRL, INPUT);
+    delay(2);
+    int idle = digitalRead(ADC_CTRL);
+
+    uint32_t raw[2] = {0, 0}, pin_mv[2] = {0, 0};
+    for (int level = 0; level < 2; level++) {
+        pinMode(ADC_CTRL, OUTPUT);
+        digitalWrite(ADC_CTRL, level);
+        delay(10);
+        uint32_t sum = 0, n = 0;
+        for (int i = 0; i < 16; i++) {
+            int v = adc1_get_raw(ADC_CHANNEL);
+            if (v >= 0) { sum += v; n++; }
+        }
+        raw[level] = n ? sum / n : 0;
+        pin_mv[level] = adc_characs ? esp_adc_cal_raw_to_voltage(raw[level], adc_characs) : 0;
+    }
+    pinMode(ADC_CTRL, ANALOG);  // same "off" state Meshtastic leaves it in
+
+    snprintf(result.response, sizeof(result.response),
+             "battdiag v%s: ctrl idle=%d (Meshtastic drives %s) mult=%.2f override=%.2f | "
+             "LOW: raw %lu pin %lumV bat %.2fV | HIGH: raw %lu pin %lumV bat %.2fV",
+             OTTERNET_SERVER_VERSION, idle, idle ? "LOW" : "HIGH", mult, config.power.adc_multiplier_override,
+             (unsigned long)raw[0], (unsigned long)pin_mv[0], pin_mv[0] * mult / 1000.0f,
+             (unsigned long)raw[1], (unsigned long)pin_mv[1], pin_mv[1] * mult / 1000.0f);
+#else
+    snprintf(result.response, sizeof(result.response), "battdiag: this board has no BATTERY_PIN/ADC_CTRL");
+#endif
     return result;
 }
 
@@ -277,6 +342,8 @@ bool HeltecCommandProcessor::handleCommand(const meshtastic_MeshPacket &mp) {
             result = handlePing(mp.from);
         } else if (strcmp(command, "rebootPico") == 0) {
             result = handleRebootPico(mp.from);
+        } else if (strcmp(command, "battdiag") == 0) {
+            result = handleBattDiag(mp.from);
         } else {
             result.handled = false;
             result.success = false;

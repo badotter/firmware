@@ -99,36 +99,12 @@ void PicoLogger::handleMessage(const meshtastic_MeshPacket &mp)
 
 void PicoLogger::checkForResponses()
 {
-    // --- Pico watchdog ---
-    static uint32_t last_ping_sent_ms = 0;
-    static uint32_t ping_sent_at_ms   = 0;
-    static bool     ping_pending      = false;
-    const uint32_t  PING_INTERVAL_MS  = 6 * 60 * 1000;   // 6 minutes
-    const uint32_t  PING_TIMEOUT_MS   = 5 * 1000;        // 5 seconds
-
-    uint32_t now = millis();
-
-    if (!ping_pending && (now - last_ping_sent_ms >= PING_INTERVAL_MS)) {
-        LOG_INFO("Watchdog: sending PING to Pico");
-        Serial1.print("PING\x04");
-        ping_sent_at_ms  = now;
-        last_ping_sent_ms = now;
-        ping_pending     = true;
-    }
-
-    //Killing the actual reboot for now, again, but will need to revisit if pico keeps hanging.
-    //Might just need much longer intervals, things happen slower than we think on the pico.
-    //
-    //if (ping_pending && (now - ping_sent_at_ms >= PING_TIMEOUT_MS)) {
-    //    LOG_WARN("Watchdog: Pico did not respond to PING, rebooting...");
-    //    ping_pending = false;
-    //    last_ping_sent_ms = now;  // Reset so we ping again after it comes back up
-    //    pinMode(OTTERNET_PICO_RESET_PIN, OUTPUT);
-    //    digitalWrite(OTTERNET_PICO_RESET_PIN, LOW);
-    //    delay(OTTERNET_PICO_RESET_MS);
-    //    digitalWrite(OTTERNET_PICO_RESET_PIN, HIGH);
-    //    pinMode(OTTERNET_PICO_RESET_PIN, INPUT);
-    //}
+    // The PING/PONG watchdog was removed in server 1.0.3 (it only added UART traffic; its
+    // reboot step had long been disabled). If it's ever wanted again: send "PING\x04" every
+    // few minutes, expect "PONG\x04" back, and on a timeout pulse the Pico's reset line:
+    // pinMode(OTTERNET_PICO_RESET_PIN, OUTPUT); digitalWrite(..., LOW);
+    // delay(OTTERNET_PICO_RESET_MS); digitalWrite(..., HIGH); pinMode(..., INPUT);
+    // (The Pico would need its PING reply put back too; it used to answer "POOONG".)
 
     //#if defined(OTTERNET_PICO_UART_TX) && defined(OTTERNET_PICO_UART_RX)
     static char uart_buffer[512];
@@ -154,10 +130,6 @@ void PicoLogger::checkForResponses()
                 // Check for ACK
                 else if (strcmp(uart_buffer, "ACK") == 0) {
                     LOG_INFO("Pico acknowledged message");
-                }
-                else if (strcmp(uart_buffer, "PONG") == 0) {
-                    LOG_INFO("Watchdog: Pico PONG received, alive");
-                    ping_pending = false;
                 }
                 else {
                     LOG_INFO("From Pico: %s", uart_buffer);
